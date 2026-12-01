@@ -149,9 +149,9 @@
   app-conf."
   [app-conf apis action]
   (if-let [api (first apis)]
-    (recur (log/spyf "App config post-api: %s" (action (assoc app-conf :api api)))
-           (rest apis)
-           action)
+    (let [app-conf (action (assoc app-conf :api api))]
+      (log/debugf "App config post-api: %s" (log/redact-secrets app-conf))
+      (recur app-conf (rest apis) action))
     app-conf))
 
 (defn apis [{:keys [disk-mode include-configuration-map channel-id] :as app-conf}]
@@ -191,13 +191,13 @@
 
 (defmethod mi/push-params :default [_ _] nil)
 (defmethod mi/push-params :code-template-libraries [_ app-conf]
-    {"libraries" (cdx/indent-str (cz/node (:server-codelibs app-conf)))
+    {"libraries" (mx/indent-str (cz/node (:server-codelibs app-conf)))
      "removedLibraryIds" "<set/>"
      "updatedCodeTemplates" "<list/>"
      "removedCodeTemplateIds" "<set/>"})
 
 (defmethod mi/push-params :channel-groups [_ app-conf]
-  {"channelGroups" (cdx/indent-str (cz/node (:server-groups app-conf)))
+  {"channelGroups" (mx/indent-str (cz/node (:server-groups app-conf)))
    "removedChannelGroupsIds" "<set/>"})
 
 (defmethod mi/preprocess :default [_ app-conf] app-conf)
@@ -205,6 +205,13 @@
   (ma/fetch-and-pre-assoc :server-codelibs :list app-conf))
 (defmethod mi/preprocess :channel-groups [_ app-conf]
   (ma/fetch-and-pre-assoc :server-groups :set app-conf))
+
+(defn- channel-set-xml
+  "The <set> of channel IDs that /channels/_deploy takes."
+  [channel-ids]
+  (cdx/emit-str
+   (apply cdx/element :set nil
+          (map #(cdx/element :string nil %) channel-ids))))
 
 ;; (defmethod mi/after-push :default [_ app-conf result] (true-200 result))
 (defmethod mi/after-push :configuration-map [_ app-conf result] (null-204 result))
@@ -228,7 +235,7 @@
          (mhttp/post-xml
           app-conf
           "/channels/_deploy"
-          (str "<set><string>" (mi/find-id api (:el-loc app-conf)) "</string></set>")
+          (channel-set-xml [(mi/find-id api (:el-loc app-conf))])
           {:returnErrors "true" :debug "false"}
           false)
          (catch Object {:keys [body]}
@@ -259,9 +266,7 @@
     (when (seq channel-ids)
       (log/infof "Deploying %d channels in bulk: %s" (count channel-ids) (pr-str channel-ids))
       (try+
-       (let [channel-set (cdx/emit-str
-                          (apply cdx/element :set nil
-                                 (map #(cdx/element :string nil %) channel-ids)))]
+       (let [channel-set (channel-set-xml channel-ids)]
          (mhttp/post-xml
           app-conf
           "/channels/_deploy"
@@ -322,9 +327,7 @@
          all-channels (distinct (concat changed-channels new-channels))]
      (if (seq all-channels)
        (do (log/infof "Deploying %d channel(s): %s" (count all-channels) (pr-str all-channels))
-           (let [channel-set (cdx/emit-str
-                              (apply cdx/element :set nil
-                                     (map #(cdx/element :string nil %) all-channels)))]
+           (let [channel-set (channel-set-xml all-channels)]
              (mhttp/post-xml app-conf "/channels/_deploy" channel-set
                              {:returnErrors "true" :debug "false"} false)
              (log/info "Deploy-changed completed successfully")))
@@ -460,7 +463,7 @@
            deconstruction []]
       ;; (log/info (str "tag: " (:tag (cz/node el-loc))))
       (if (cz/end? el-loc)
-        (conj deconstruction [file-path (cdx/indent-str (cz/root el-loc))])
+        (conj deconstruction [file-path (mx/indent-str (cz/root el-loc))])
         (let [[script-name script] (find-name-val el-loc)
               [next-el-loc deconstruction] (if script
                                              (let [script-name (str (mf/safe-name script-name) ".js")]
@@ -489,6 +492,30 @@
     (when (= tagname (:tag (cz/node loc)))
       loc)))
 
+(defn- database-script=
+  "Returns a query predicate that matches if the current exact node is a tag named
+  tagname directly under the properties of the connector tagged connector-tag
+  and those properties have useScript set to true. A Database Reader or Writer
+  only holds JavaScript in its select, update and query tags when useScript is
+  true. Otherwise they hold SQL, which stays in the XML."
+  [tagname connector-tag]
+  (fn [loc]
+    (when (= tagname (:tag (cz/node loc)))
+      (when-let [props (cz/up loc)]
+        (when (and (= :properties (:tag (cz/node props)))
+                   (some-> (cz/up props) cz/node :tag (= connector-tag))
+                   (= "true" (cdzx/xml1-> props :useScript cdzx/text)))
+          loc)))))
+
+(defn- connector-script-name
+  "Builds the script name prefix for the connector holding the script loc, the
+  same way as for the JavaScript Reader and Writer scripts. Source connectors
+  start with sourceConnector and destination connectors with destinationConnector."
+  [prefix loc]
+  (let [name (cdzx/xml1-> loc cz/up cz/up :name cdzx/text)]
+    (str prefix (when-not (cs/blank? name)
+                  (str "-" name)))))
+
 (def channel-deconstructors
   [[(fn [_] "PreprocessingScript")
     #(cdzx/xml1-> % (this-tag= :preprocessingScript))]
@@ -502,15 +529,20 @@
    [(fn [_] "UndeployScript")
     #(cdzx/xml1-> % (this-tag= :undeployScript))]
 
-   [(fn [loc] (let [name (cdzx/xml1-> loc cz/up cz/up :name cdzx/text)]
-                (str "destinationConnector" (when-not (cs/blank? name)
-                                              (str "-" name)))))
+   [(partial connector-script-name "destinationConnector")
     #(cdzx/xml1-> % (this-tag= :script) [cz/up :properties cz/up :connector])]
 
-   [(fn [loc] (let [name (cdzx/xml1-> loc cz/up cz/up :name cdzx/text)]
-                (str "sourceConnector" (when-not (cs/blank? name)
-                                         (str "-" name)))))
+   [(partial connector-script-name "sourceConnector")
     #(cdzx/xml1-> % (this-tag= :script) [cz/up :properties cz/up :sourceConnector])]
+
+   [(fn [loc] (str (connector-script-name "sourceConnector" loc) "-select"))
+    #(cdzx/xml1-> % (database-script= :select :sourceConnector))]
+
+   [(fn [loc] (str (connector-script-name "sourceConnector" loc) "-update"))
+    #(cdzx/xml1-> % (database-script= :update :sourceConnector))]
+
+   [(fn [loc] (connector-script-name "destinationConnector" loc))
+    #(cdzx/xml1-> % (database-script= :query :connector))]
 
    [(partial name-script-sequence "sourceConnector-filter-step-")
     #(cdzx/xml1-> %
@@ -561,8 +593,8 @@
                               disk-mode)]
     (case effective-disk-mode
       "groups" (let [index-loc (mx/to-zip (slurp file-path))]
-                 [[file-path (cdx/indent-str (cz/root (mx/add-update-child (cdzx/xml1-> index-loc :channels) el-loc)))]])
-      "items" [[file-path (cdx/indent-str (cz/node el-loc))]]
+                 [[file-path (mx/indent-str (cz/root (mx/add-update-child (cdzx/xml1-> index-loc :channels) el-loc)))]])
+      "items" [[file-path (mx/indent-str (cz/node el-loc))]]
       (deconstruct-node
        file-path
        el-loc
@@ -575,8 +607,8 @@
 (defmethod mi/deconstruct-node :code-templates [{:keys [disk-mode] :as app-conf} file-path el-loc]
   (case disk-mode
     "groups" (let [index-loc (mx/to-zip (slurp file-path))]
-               [[file-path (cdx/indent-str (cz/root (mx/add-update-child (cdzx/xml1-> index-loc :codeTemplates) el-loc)))]])
-    "items" [[file-path (cdx/indent-str (cz/node el-loc))]]
+               [[file-path (mx/indent-str (cz/root (mx/add-update-child (cdzx/xml1-> index-loc :codeTemplates) el-loc)))]])
+    "items" [[file-path (mx/indent-str (cz/node el-loc))]]
     (deconstruct-node
      file-path
      el-loc
@@ -586,7 +618,7 @@
 
 (defmethod mi/deconstruct-node :global-scripts [{:keys [disk-mode] :as app-conf} file-path el-loc]
   (if-not (= disk-mode "code")
-    [[file-path (cdx/indent-str (cz/node el-loc))]]
+    [[file-path (mx/indent-str (cz/node el-loc))]]
     (deconstruct-node
      file-path
      el-loc
@@ -595,7 +627,7 @@
          [(cdzx/text name-loc) (cz/right name-loc)])))))
 
 (defmethod mi/deconstruct-node :default [_ file-path el-loc]
-  [[file-path (cdx/indent-str (cz/node el-loc))]]) ;; just return whole node
+  [[file-path (mx/indent-str (cz/node el-loc))]]) ;; just return whole node
 
 (comment
 

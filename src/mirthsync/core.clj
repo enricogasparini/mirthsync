@@ -71,7 +71,8 @@
         (log/info "Finished!")
         ;; Perform auto-commit after successful operation
         (mgit/auto-commit-after-operation app-conf)
-        (log/spy :trace app-conf)))))
+        (log/trace (log/redact-secrets app-conf))
+        app-conf))))
 
 
 (defn- exit-prep
@@ -87,26 +88,20 @@
         conf (if-not (seq (:exit-msg conf))
                (try
                  (run conf)
-                 (catch clojure.lang.ExceptionInfo e
-                   (let [data (ex-data e)
-                         error-type (:type data)]
-                     (case error-type
-                       (:channel-not-found :channel-fetch-error :channel-empty)
-                       (-> conf
-                           (assoc :exit-code 1)
-                           (assoc :exit-msg (str "ERROR: " (.getMessage e))))
-
-                       ;; Default for other ExceptionInfo
-                       (do
-                         (.printStackTrace e)
-                         (-> conf
-                             (assoc :exit-code 1)
-                             (assoc :exit-msg (.getMessage e)))))))
                  (catch Exception e
-                   (.printStackTrace e)
-                   (-> conf
-                       (assoc :exit-code 1)
-                       (assoc :exit-msg (.getMessage e)))))
+                   ;; A failed request has already been put into words
+                   ;; where it happened, so its stack trace waits for -v.
+                   ;; Anything else is unexpected and always shows it.
+                   (let [channel-failure? (contains? #{:channel-not-found :channel-fetch-error :channel-empty}
+                                                     (:type (ex-data e)))]
+                     (when (or (not (or channel-failure? (http/described-failure? e)))
+                               (pos? (or (:verbosity conf) 0)))
+                       (log/error e))
+                     (-> conf
+                         (assoc :exit-code 1)
+                         (assoc :exit-msg (if channel-failure?
+                                            (str "ERROR: " (.getMessage e))
+                                            (or (.getMessage e) (str e))))))))
                conf)]
     (exit-prep conf)))
 
